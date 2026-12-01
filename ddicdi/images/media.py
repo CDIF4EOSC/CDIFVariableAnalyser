@@ -1,4 +1,4 @@
-"""Decoding an uploaded image: format, size, checksum, and the JPEG preview and thumbnail kept.
+"""Decoding an uploaded image: format, size, checksums, and the JPEG preview and thumbnail kept.
 
 Only JPEG, PNG, WebP and TIFF are accepted, decided by the decoded format, not the file
 name. The pixel count is checked before the image is decoded, so a small file that
@@ -40,6 +40,7 @@ class Processed:
     height: int
     size: int
     md5: str
+    sha256: str
     preview: bytes  # JPEG, long side at most settings.image_preview_side
     thumb: bytes  # JPEG, long side at most settings.image_thumb_side
     taken: str = ""  # YYYY-MM-DD the photo was taken (EXIF), "" when not recorded
@@ -131,6 +132,7 @@ def process(content: bytes, filename: str) -> Processed:
         height=rgb.height,
         size=len(content),
         md5=hashlib.md5(content).hexdigest(),
+        sha256=hashlib.sha256(content).hexdigest(),
         preview=_jpeg(rgb, settings.image_preview_side, 85),
         thumb=_jpeg(rgb, settings.image_thumb_side, 80),
         taken=taken,

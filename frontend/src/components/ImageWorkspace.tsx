@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { DatasetInfo, ImageCheck, ImageCollection, ImageItem, CollectionSaveResult, ImageSuggestion, JsonLdDoc, Vocabularies } from "../types";
+import type { DatasetInfo, ImageCheck, ImageCollection, PackageCheck, ImageItem, CollectionSaveResult, ImageSuggestion, JsonLdDoc, Vocabularies } from "../types";
 import { DatasetPanel, KeywordInput, SharedFields, checklist, datesInvalid } from "./DatasetPanel";
 import { IconCode, IconDownload, IconLogo, IconPlus, IconSpinner, IconX } from "./Icons";
 
@@ -336,27 +336,50 @@ function SaveModal({ saved, onPick, onClose, onQlever }: { saved: CollectionSave
   );
 }
 
-function CheckModal({ results, onPick, onClose }: { results: ImageCheck[] | null; onPick: (id: string) => void; onClose: () => void }) {
-  const bad = results?.filter((r) => r.shacl.missing_required.length || r.shacl.violation_count || !r.shacl.checked) ?? [];
+type CheckResults = { images: ImageCheck[]; pkg: PackageCheck };
+
+function issuesOf(s: ImageCheck["shacl"]): string[] {
+  return [...s.missing_required, ...(s.checked ? s.violations : [`Not checked: ${s.reason ?? "unavailable"}`])];
+}
+
+function CheckModal({ results: all, onPick, onBundle, onClose }: {
+  results: CheckResults | null;
+  onPick: (id: string) => void;
+  onBundle: () => void;
+  onClose: () => void;
+}) {
+  const results = all?.images ?? null;
+  const bad = results?.filter((r) => issuesOf(r.shacl).length) ?? [];
+  const pkg = all?.pkg.shacl;
+  const pkgIssues = pkg ? issuesOf(pkg) : [];
   return (
     <div className="scrim center" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal" role="dialog" aria-label="CDIF check">
         <div className="drawer-head">
           <div className="col" style={{ gap: 4, flexGrow: 1 }}>
-            <span className="eyebrow">CDIF SHACL · one record per image</span>
+            <span className="eyebrow">CDIF SHACL · one record per image, one for the package</span>
             <h2 style={{ color: !results ? undefined : bad.length ? "#b91c1c" : "#15803d" }}>
               {!results ? "Checking…" : bad.length ? `${bad.length} of ${results.length} images need attention` : `All ${results.length} images pass`}
             </h2>
-            <p>Each image's CDIF checked against the CDIF shapes, and the required fields the converter would otherwise fill with a stand-in.</p>
+            <p>Each image's CDIF checked against the CDIF shapes, and the required fields the converter would otherwise fill with a stand-in. The package is the collection's record in the RO-Crate download, checked against the Discovery shapes and the CDIF manifest rules.</p>
           </div>
           <button type="button" className="btn" style={{ width: 32, padding: 0, justifyContent: "center" }} aria-label="Close" onClick={onClose}><IconX /></button>
         </div>
         <div className="drawer-body">
           {!results ? <div className="row" style={{ gap: 8 }}><IconSpinner size={18} /> Validating…</div> : (
             <ul className="check-list">
+              {pkg && (
+                <li key="package">
+                  <button type="button" className="linkish" onClick={onBundle}>Package (RO-Crate)</button>
+                  <span className={pkgIssues.length ? "bad" : "good"}>
+                    {pkgIssues.length ? `${pkgIssues.length} note${pkgIssues.length === 1 ? "" : "s"}` : "passes"}{pkg.checked ? ` · ${pkg.warnings} warning${pkg.warnings === 1 ? "" : "s"}` : ""}
+                  </span>
+                  {pkgIssues.length > 0 && <ul>{pkgIssues.map((m) => <li key={m}>{m}</li>)}</ul>}
+                </li>
+              )}
               {results.map((r) => {
                 const s = r.shacl;
-                const issues = [...s.missing_required, ...(s.checked ? s.violations : [`Not checked: ${s.reason ?? "unavailable"}`])];
+                const issues = issuesOf(s);
                 return (
                   <li key={r.id}>
                     <button type="button" className="linkish" onClick={() => onPick(r.id)}>{r.filename}</button>
@@ -371,6 +394,42 @@ function CheckModal({ results, onPick, onClose }: { results: ImageCheck[] | null
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+/** The downloads of a collection: the RO-Crate with or without the images, or the
+ * collection's CDIF record alone (for a catalogue that harvests records). */
+function DownloadMenu({ fullCrate, onPick, onClose }: { fullCrate: boolean; onPick: (path: string) => void; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const onDoc = (e: MouseEvent) => {
+      if (box.current && !box.current.contains(e.target as Node) && !(e.target as HTMLElement).closest("[aria-haspopup=menu]")) onClose();
+    };
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [onClose]);
+  const items = [
+    { path: "rocrate.zip?with_images=true", label: "RO-Crate with images", disabled: !fullCrate,
+      note: fullCrate ? "The image files, each image's CDIF record and the collection's" : "Not available: images opened from QLever have no file" },
+    { path: "rocrate.zip", label: "RO-Crate, metadata only", disabled: false,
+      note: "The CDIF records; images named by their download URL" },
+    { path: `collection.cdif.jsonld${fullCrate ? "?with_images=true" : ""}`, label: "Collection record", disabled: false,
+      note: "The collection's CDIF record alone (.jsonld), for a catalogue" },
+  ];
+  return (
+    <div ref={box} className="popover dl-menu" role="menu" aria-label="Download">
+      {items.map((i) => (
+        <button key={i.label} type="button" role="menuitem" className="dl-item" disabled={i.disabled} onClick={() => onPick(i.path)}>
+          <strong>{i.label}</strong>
+          <small>{i.note}</small>
+        </button>
+      ))}
     </div>
   );
 }
@@ -399,7 +458,8 @@ export function ImageWorkspace({ collection, vocabularies, onChange, onClose, on
   const [selected, setSelected] = useState<string | null>(collection.images[0]?.id ?? null);
   const [adding, setAdding] = useState(false);
   const [downloading, setDownloading] = useState(false);
-  const [check, setCheck] = useState<ImageCheck[] | null | undefined>(undefined);
+  const [check, setCheck] = useState<CheckResults | null | undefined>(undefined);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [saved, setSaved] = useState<CollectionSaveResult | null | undefined>(undefined);
   const [cdif, setCdif] = useState<{ doc: JsonLdDoc | null; filename: string } | null>(null);
   const latest = useRef(collection);
@@ -475,10 +535,11 @@ export function ImageWorkspace({ collection, vocabularies, onChange, onClose, on
     onChange({ ...next, images: next.images.map((i) => ({ ...i, ai_status: known.get(i.id)?.ai_status ?? i.ai_status })) });
     onToast("Bundle defaults saved");
   };
-  const download = async () => {
+  const download = async (path: string) => {
+    setMenuOpen(false);
     setDownloading(true);
     try {
-      const { blob, filename } = await api.blob(`/api/images/${collection.id}/cdif.zip`);
+      const { blob, filename } = await api.blob(`/api/images/${collection.id}/${path}`);
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
       a.download = filename;
@@ -493,7 +554,8 @@ export function ImageWorkspace({ collection, vocabularies, onChange, onClose, on
   const runCheck = async () => {
     setCheck(null);
     try {
-      setCheck(await api.checkImages(collection.id));
+      const [images, pkg] = await Promise.all([api.checkImages(collection.id), api.checkPackage(collection.id)]);
+      setCheck({ images, pkg });
     } catch (e) {
       setCheck(undefined);
       onToast((e as Error).message, "err");
@@ -521,7 +583,7 @@ export function ImageWorkspace({ collection, vocabularies, onChange, onClose, on
 
   const item = collection.images.find((i) => i.id === selected) ?? null;
   const toReview = collection.images.filter((i) => i.suggestion).length;
-  const bundleChecks = checklist(collection.bundle).filter((c) => !["Title", "Description", "Persistent identifier", "Download URL"].includes(c.label));
+  const bundleChecks = checklist(collection.bundle).filter((c) => !["Title", "Download URL"].includes(c.label));
   const full = collection.images.length >= collection.max_images;
 
   useEffect(() => {
@@ -555,9 +617,13 @@ export function ImageWorkspace({ collection, vocabularies, onChange, onClose, on
         </div>
         <span className="grow" />
         <button type="button" className="hbtn" disabled={check === null} title="Check every image's CDIF against the CDIF SHACL shapes" onClick={() => void runCheck()}>Check</button>
-        <button type="button" className="hbtn primary" disabled={downloading} title="Download a zip with one CDIF file per image" onClick={() => void download()}>
-          <IconDownload /> {downloading ? "Preparing…" : <>Download<span className="wide-only"> CDIF zip</span></>}
-        </button>
+        <div style={{ position: "relative" }}>
+          <button type="button" className="hbtn primary" disabled={downloading} aria-haspopup="menu" aria-expanded={menuOpen}
+            title="Download the collection as an RO-Crate, or its CDIF record" onClick={() => setMenuOpen((o) => !o)}>
+            <IconDownload /> {downloading ? "Preparing…" : <>Download<span className="wide-only"> RO-Crate</span> ▾</>}
+          </button>
+          {menuOpen && <DownloadMenu fullCrate={collection.full_crate} onPick={(path) => void download(path)} onClose={() => setMenuOpen(false)} />}
+        </div>
         {onQlever && (
           <div className="fmt-switch qlever-group" role="group" aria-label="QLever store">
             <span className="group-label wide-only">QLever</span>
@@ -647,7 +713,7 @@ export function ImageWorkspace({ collection, vocabularies, onChange, onClose, on
         </div>
       </div>
       {saved !== undefined && <SaveModal saved={saved} onPick={(id) => { setSelected(id); setView("images"); setSaved(undefined); }} onClose={() => setSaved(undefined)} onQlever={onQlever && (() => { setSaved(undefined); onQlever(); })} />}
-      {check !== undefined && <CheckModal results={check} onPick={(id) => { setSelected(id); setView("images"); setCheck(undefined); }} onClose={() => setCheck(undefined)} />}
+      {check !== undefined && <CheckModal results={check} onPick={(id) => { setSelected(id); setView("images"); setCheck(undefined); }} onBundle={() => { setView("bundle"); setCheck(undefined); }} onClose={() => setCheck(undefined)} />}
       {cdif && <CdifModal doc={cdif.doc} filename={cdif.filename} onClose={() => setCdif(null)} />}
     </div>
   );

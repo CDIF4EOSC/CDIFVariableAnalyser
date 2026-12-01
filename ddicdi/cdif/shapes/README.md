@@ -13,3 +13,17 @@ Image records declare only the core and discovery profiles, so the image Check
 override above does not apply to it.
 
 To update: copy the files again from the new commit and change the commit above.
+
+## Manifest rules (patched)
+
+`CDIF-Manifest-Rules.shacl` is `manifestRules.shacl` from the CDIF Manifest profile
+repository (CC-BY-4.0), https://github.com/Cross-Domain-Interoperability-Framework/profile-manifest,
+tag `v1.1.1` (commit 5d77fab058f0d62007291baeb3799147900b76db). It checks the
+collection record (`cdifmetadata.json`) of an image collection's RO-Crate download
+(`POST /api/images/{id}/package/check`).
+
+One patch: upstream finds the catalog record by `schema:additionalType "dcat:CatalogRecord"`
+as a string. Our records, the CDIF examples and the Discovery shapes give it as the
+IRI `dcat:CatalogRecord`, so the two SPARQL targets (`CDIFManifestConformsToShape`,
+`CDIFManifestShape`) accept either form, as the Discovery shapes already do. Without the
+patch the conformance rule matches no node and passes without checking anything.

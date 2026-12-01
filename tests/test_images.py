@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import uuid
@@ -160,14 +161,161 @@ def test_check_reports_missing_required(client):
     assert "Title" in missing and "Licence" in missing and "Date modified" in missing
 
 
-def test_zip_has_one_file_per_image(client):
-    body = upload(client, ("a.jpg", picture(), "image/jpeg"), ("a.png", picture("PNG"), "image/png")).json()
-    r = client.get(f"/api/images/{body['id']}/cdif.zip")
+# -- RO-Crate (CDIF Manifest profile) ------------------------------------------------
+
+
+def _crate(client, cid, with_images):
+    r = client.get(f"/api/images/{cid}/rocrate.zip", params={"with_images": with_images})
+    assert r.status_code == 200, r.text
     assert r.headers["content-type"] == "application/zip"
-    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
-        names = zf.namelist()
-        assert names == ["a.cdif.jsonld", "a-2.cdif.jsonld"]
-        assert json.loads(zf.read(names[1]))["schema:distribution"][0]["schema:encodingFormat"] == ["image/png"]
+    zf = zipfile.ZipFile(io.BytesIO(r.content))
+    meta = json.loads(zf.read("ro-crate-metadata.json"))
+    return r, zf, {n["@id"]: n for n in meta["@graph"]}, json.loads(zf.read("cdifmetadata.json"))
+
+
+def _harbour(client):
+    jpg, png = picture(), picture("PNG")
+    body = upload(client, ("IMG 1.jpg", jpg, "image/jpeg"), ("IMG 1.png", png, "image/png")).json()
+    cid, (a, b) = body["id"], body["images"]
+    client.put(f"/api/images/{cid}/bundle", json={
+        "title": "Harbour fieldwork", "description": "Photos of the harbour.", "license": LICENCE,
+        "identifier": "https://doi.org/10.1234/abc", "date_modified": "2026-11-23", "keywords": ["harbour"],
+        "creators": [{"name": "Ada Lovelace", "identifier": "0000-0002-1825-0097", "affiliation": "Sikt"}],
+        "publisher": {"name": "Sikt", "kind": "organization"},
+    })
+    client.put(f"/api/images/{cid}/items/{a['id']}/info", json={"title": "Quay", "content_url": "https://example.org/q.jpg"})
+    client.put(f"/api/images/{cid}/items/{b['id']}/info",
+               json={"license": "https://creativecommons.org/publicdomain/zero/1.0/"})
+    return cid, a, b, jpg, png
+
+
+def test_rocrate_with_images(client, tmp_path):
+    cid, a, b, jpg, png = _harbour(client)
+    assert client.get(f"/api/images/{cid}").json()["full_crate"] is True
+    r, zf, nodes, record = _crate(client, cid, True)
+    assert 'filename="Harbour_fieldwork_RO-Crate.zip"' in r.headers["content-disposition"]
+    assert zf.namelist() == ["ro-crate-metadata.json", "cdifmetadata.json", "metadata/IMG_1.cdif.jsonld",
+                             "metadata/IMG_1-2.cdif.jsonld", "images/IMG_1.jpg", "images/IMG_1.png"]
+    assert zf.read("images/IMG_1.jpg") == jpg and zf.read("images/IMG_1.png") == png  # the files as uploaded
+    assert zf.getinfo("images/IMG_1.jpg").compress_type == zipfile.ZIP_STORED
+    assert not list((tmp_path / "work" / cid).glob(".crate-*"))  # the zip built on disk is gone
+
+    assert nodes["ro-crate-metadata.json"]["conformsTo"] == {"@id": "https://w3id.org/ro/crate/1.2"}
+    root = nodes["./"]
+    assert (root["name"], root["license"], root["identifier"]) == (
+        "Harbour fieldwork", {"@id": LICENCE}, "https://doi.org/10.1234/abc")
+    assert root["creator"] == [{"@id": "https://orcid.org/0000-0002-1825-0097"}]
+    assert nodes["https://orcid.org/0000-0002-1825-0097"]["affiliation"] == {"@id": root["publisher"]["@id"]}
+    assert {p["@id"] for p in root["hasPart"]} == {n for n in zf.namelist() if n != "ro-crate-metadata.json"}
+    # the CDIF metadata file, as the CDIF book's RO-Crate section asks
+    cdif_file = nodes["cdifmetadata.json"]
+    assert [c["@id"] for c in cdif_file["conformsTo"]] == [c["@id"] for c in record["schema:subjectOf"]["dcterms:conformsTo"]]
+    assert {"@id": "https://w3id.org/cdif/manifest/1.1"} in cdif_file["conformsTo"]
+    assert cdif_file["contentSize"] == str(len(zf.read("cdifmetadata.json")))
+    image = nodes["images/IMG_1.jpg"]
+    assert image["@type"] == ["File", "ImageObject"] and image["name"] == "Quay"
+    assert image["sha256"] == hashlib.sha256(jpg).hexdigest() and image["contentUrl"] == "https://example.org/q.jpg"
+    assert "license" not in image  # the root's
+    assert nodes["images/IMG_1.png"]["license"] == {"@id": "https://creativecommons.org/publicdomain/zero/1.0/"}
+    rec = nodes["metadata/IMG_1.cdif.jsonld"]
+    assert rec["about"] == {"@id": "images/IMG_1.jpg"}
+    assert rec["sha256"] == hashlib.sha256(zf.read("metadata/IMG_1.cdif.jsonld")).hexdigest()
+
+    # the collection record: the zip as a DataDownload with a MediaObject per file
+    conforms = [c["@id"] for c in record["schema:subjectOf"]["dcterms:conformsTo"]]
+    assert "https://w3id.org/cdif/manifest/1.1" in conforms
+    dist = record["schema:distribution"][0]
+    assert dist["schema:encodingFormat"] == ["application/zip"]
+    parts = {p["schema:name"]: p for p in dist["schema:hasPart"]}
+    assert set(parts) == {n for n in zf.namelist() if n.startswith(("images/", "metadata/"))}
+    assert parts["images/IMG_1.jpg"]["schema:size"] == {
+        "@type": ["schema:QuantitativeValue"], "schema:value": len(jpg), "schema:unitText": "byte"}
+    assert parts["metadata/IMG_1.cdif.jsonld"]["schema:about"] == {"@id": parts["images/IMG_1.jpg"]["@id"]}
+    # each image's record is the one the single download gives
+    single = client.get(f"/api/images/{cid}/items/{a['id']}/cdif").json()
+    single["schema:subjectOf"].pop("schema:sdDatePublished")
+    inside = json.loads(zf.read("metadata/IMG_1.cdif.jsonld"))
+    inside["schema:subjectOf"].pop("schema:sdDatePublished")
+    assert inside == single
+
+
+def test_rocrate_metadata_only(client):
+    cid, a, b, jpg, png = _harbour(client)
+    r, zf, nodes, record = _crate(client, cid, False)
+    assert 'filename="Harbour_fieldwork_RO-Crate_metadata.zip"' in r.headers["content-disposition"]
+    assert not [n for n in zf.namelist() if n.startswith("images/")]
+    # an image elsewhere is its URL; one without a URL keeps the path it would have
+    assert "https://example.org/q.jpg" in nodes and "images/IMG_1.png" in nodes
+    assert "sha256" not in nodes["https://example.org/q.jpg"]  # not in the package
+    assert nodes["metadata/IMG_1.cdif.jsonld"]["about"] == {"@id": "https://example.org/q.jpg"}
+    names = {p["schema:name"] for p in record["schema:distribution"][0]["schema:hasPart"]}
+    assert "https://example.org/q.jpg" in names and "images/IMG_1.png" in names
+    standalone = client.get(f"/api/images/{cid}/collection.cdif.jsonld")
+    assert standalone.headers["content-type"] == "application/ld+json"
+    assert json.loads(standalone.content)["schema:distribution"][0]["schema:name"] == "Harbour_fieldwork_RO-Crate_metadata.zip"
+
+
+def test_package_check(client):
+    cid, *_ = _harbour(client)
+    out = client.post(f"/api/images/{cid}/package/check").json()
+    assert out["full_crate"] is True
+    shacl = out["shacl"]
+    if not shacl["checked"]:
+        pytest.skip(shacl["reason"])
+    assert shacl["shapes"] == "CDIF-Discovery-Shapes.ttl + CDIF-Manifest-Rules.shacl"
+    assert shacl["violation_count"] == 0, shacl["violations"]
+    assert [m for m in shacl["missing_required"] if "download URL" in m]  # IMG 1.png has none
+
+    bare = upload(client, ("a.jpg", picture(), "image/jpeg")).json()["id"]
+    notes = " ".join(client.post(f"/api/images/{bare}/package/check").json()["shacl"]["missing_required"])
+    assert "Package identifier" in notes and "Licence" in notes and "Collection name" in notes
+
+
+def test_manifest_rules_need_the_conformance(client):
+    """The vendored rules are patched to find a catalog record typed with the IRI
+    dcat:CatalogRecord; upstream matched only the string and so checked nothing."""
+    cid, *_ = _harbour(client)
+    record = client.get(f"/api/images/{cid}/collection.cdif.jsonld").json()
+    record["schema:subjectOf"]["dcterms:conformsTo"] = [
+        c for c in record["schema:subjectOf"]["dcterms:conformsTo"] if "manifest" not in c["@id"]]
+    result = shacl_check(cdif_graph(record), shapes=qlever.MANIFEST_SHAPES)
+    if not result["checked"]:
+        pytest.skip(result["reason"])
+    assert result["violation_count"] == 1 and "manifest" in result["violations"][0]
+
+
+def test_rocrate_without_kept_files(client, fake_qlever):
+    body = upload(client, ("a.jpg", picture(), "image/jpeg")).json()
+    client.post(f"/api/images/{body['id']}/qlever")
+    coll = client.post(f"/api/images/from-qlever/{uuid.UUID(body['images'][0]['id'])}").json()
+    assert coll["full_crate"] is False
+    r = client.get(f"/api/images/{coll['id']}/rocrate.zip", params={"with_images": True})
+    assert r.status_code == 409
+    _, zf, nodes, record = _crate(client, coll["id"], False)
+    assert "images/a.jpg" in nodes and zf.namelist()[0] == "ro-crate-metadata.json"
+    # no DOI: the crate root and the CDIF record share the record's IRI
+    assert nodes["./"]["identifier"] == record["@id"] == record["schema:identifier"]["schema:value"]
+    notes = client.post(f"/api/images/{coll['id']}/package/check").json()
+    assert notes["full_crate"] is False
+    assert any("without the file" in m for m in notes["shacl"]["missing_required"])
+
+
+def test_original_kept_and_removed(client, tmp_path):
+    body = upload(client, ("a.jpg", picture(), "image/jpeg"), ("b.png", picture("PNG"), "image/png")).json()
+    d = tmp_path / "work" / body["id"]
+    assert sorted(p.name.split(".", 1)[1] for p in d.glob("*.original.*")) == ["original.jpg", "original.png"]
+    assert not list(d.glob(".incoming-*"))
+    client.delete(f"/api/images/{body['id']}/items/{body['images'][0]['id']}")
+    assert [p.suffix for p in d.glob("*.original.*")] == [".png"]
+
+
+def test_rejected_upload_keeps_no_file(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "max_images", 1)
+    body = upload(client, ("a.jpg", picture(), "image/jpeg")).json()
+    r = client.post(f"/api/images/{body['id']}/items", files=[("files", ("b.jpg", picture(), "image/jpeg"))])
+    assert r.json()["rejected"][0]["filename"] == "b.jpg"
+    d = tmp_path / "work" / body["id"]
+    assert len(list(d.glob("*.original.*"))) == 1 and not list(d.glob(".incoming-*"))
 
 
 def test_delete_image_and_collection(client, tmp_path):

@@ -172,7 +172,9 @@ export function KeywordInput({ keywords, onChange, placeholder = "Type a keyword
 }
 
 // Checklist items an image never inherits from the bundle, so the bundle does not list them.
-const IMAGE_OWN = new Set(["Title", "Description", "Persistent identifier", "Download URL"]);
+// Checklist items the bundle has no say in: each image's title and download URL. Its
+// description and identifier are the package's (the RO-Crate), never inherited.
+const IMAGE_OWN = new Set(["Title", "Download URL"]);
 
 // -- dates --------------------------------------------------------------------------
 
@@ -491,10 +493,16 @@ export function DatasetPanel({ info, filename, fileSize, fileMd5, vocabularies, 
               vocabularies={vocabularies}
               keywords={bundle ? "bundle" : true}
               citationTop={bundle ? (
-                <label className="field">
-                  <span>Collection name <span className="hint-label">names the collection in QLever; images keep their own titles</span></span>
-                  <input value={draft.title} placeholder="e.g. Harbour fieldwork 2021" onChange={(e) => set("title", e.target.value)} />
-                </label>
+                <>
+                  <label className="field">
+                    <span>Collection name <span className="hint-label">names the collection (QLever, RO-Crate); images keep their own titles</span></span>
+                    <input value={draft.title} placeholder="e.g. Harbour fieldwork 2021" onChange={(e) => set("title", e.target.value)} />
+                  </label>
+                  <label className="field">
+                    <span>Collection description <span className="hint-label">the package's; images keep their own</span></span>
+                    <textarea rows={3} value={draft.description} placeholder="What the images show, where and why they were taken" onChange={(e) => set("description", e.target.value)} />
+                  </label>
+                </>
               ) : (
                 <>
                   <label className="field">
@@ -507,7 +515,20 @@ export function DatasetPanel({ info, filename, fileSize, fileMd5, vocabularies, 
                   </label>
                 </>
               )}
-              beforeDates={!bundle && <fieldset>
+              beforeDates={bundle ? <fieldset>
+                <legend>Package <span className="hint-label">the RO-Crate download as a whole · not inherited by the images</span></legend>
+                <div className="grid2">
+                  <label className="field">
+                    <span>Package identifier</span>
+                    <input value={draft.identifier} placeholder="https://doi.org/10.…" onChange={(e) => set("identifier", e.target.value)} />
+                    <small>DOI, handle or URL of the collection</small>
+                  </label>
+                  <label className="field">
+                    <span>Landing page</span>
+                    <input value={draft.url} placeholder="https://…" onChange={(e) => set("url", e.target.value)} />
+                  </label>
+                </div>
+              </fieldset> : <fieldset>
                 <legend>Identification</legend>
                 <div className="grid2">
                   <label className="field">
@@ -551,7 +572,7 @@ export function DatasetPanel({ info, filename, fileSize, fileMd5, vocabularies, 
             </ul>
             <p>
               {bundle
-                ? "Title, description, identifier and download URL are set per image on the Images tab."
+                ? "Each image's title, description, identifier and download URL are set on the Images tab; the description and identifier here are the collection's."
                 : "Variables count too: a description and an ELSST concept on each variable clear the remaining CDIF warnings."}
             </p>
           </aside>

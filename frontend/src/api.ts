@@ -1,4 +1,4 @@
-import type { CategoryStats, DatasetInfo, EnrichKind, EnrichResponse, FileInfo, ImageCheck, ImageCollection, ImageItem, CollectionSaveResult, ImageSuggestion, JsonLdDoc, OutputBody, OutputFormat, PreviewPage, QleverDocument, QleverFormat, QleverSaveResult, ShaclResult, Statistics, Variable } from "./types";
+import type { CategoryStats, DatasetInfo, EnrichKind, EnrichResponse, FileInfo, ImageCheck, ImageCollection, PackageCheck, ImageItem, CollectionSaveResult, ImageSuggestion, JsonLdDoc, OutputBody, OutputFormat, PreviewPage, QleverDocument, QleverFormat, QleverSaveResult, ShaclResult, Statistics, Variable } from "./types";
 
 let apiKey = "";
 export function setApiKey(key: string) {
@@ -148,6 +148,7 @@ export const api = {
     request<ImageItem>(`/api/images/${id}/items/${imageId}/describe`, { method: "POST" }),
   imageCdif: (id: string, imageId: string) => request<JsonLdDoc>(`/api/images/${id}/items/${imageId}/cdif`),
   checkImages: (id: string) => request<ImageCheck[]>(`/api/images/${id}/check`, { method: "POST" }),
+  checkPackage: (id: string) => request<PackageCheck>(`/api/images/${id}/package/check`, { method: "POST" }),
   /** A file of the API as a blob: pictures and the zip need the API key header too. */
   async blob(url: string): Promise<{ blob: Blob; filename: string }> {
     const headers = new Headers();

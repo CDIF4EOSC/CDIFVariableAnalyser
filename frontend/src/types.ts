@@ -452,6 +452,15 @@ export interface ImageCollection {
   rejected: { filename: string; reason: string }[];
   max_images: number;
   ai_configured: boolean;
+  /** Every image's uploaded file is kept: the RO-Crate can include the images. */
+  full_crate: boolean;
+}
+
+/** The collection's CDIF record (cdifmetadata.json of the RO-Crate) against the
+ * Discovery shapes and the CDIF manifest rules; missing_required lists what the package lacks. */
+export interface PackageCheck {
+  full_crate: boolean;
+  shacl: ShaclResult;
 }
 
 export interface ImageCheck {

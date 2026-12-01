@@ -6,8 +6,9 @@ empty. Fields that name one image (title, description, identifiers, URLs) are ne
 inherited, and keywords are the image's own followed by the bundle's.
 
 A collection lives in the same work directory as tabular uploads, as
-``<id>/collection.json`` plus a JPEG preview and thumbnail per image, and expires with
-them (``UploadStore.cleanup_expired``). It has no meta.json, so the tabular endpoints
+``<id>/collection.json`` plus, per image, the uploaded file as it came
+(``<image>.original.<ext>``, for the RO-Crate download) and a JPEG preview and
+thumbnail, and expires with them (``UploadStore.cleanup_expired``). It has no meta.json, so the tabular endpoints
 see no upload under its id.
 """
 
@@ -30,6 +31,9 @@ COLLECTION_FILE = "collection.json"
 
 # Fields of DatasetInfo that describe one image only, so an image never inherits them.
 OWN_FIELDS = frozenset({"title", "description", "identifier", "url", "content_url", "record_id", "keywords"})
+
+# Extension of the kept original, by media type (``media.FORMATS``).
+ORIGINAL_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/tiff": ".tif"}
 
 # AI description of one image: not asked yet, asked, answered, failed.
 AI_STATES = ("pending", "running", "done", "failed")
@@ -76,6 +80,8 @@ class ImageItem:
     suggestion: Suggestion | None = None
     # False for an image opened from QLever: only its metadata came back, no preview.
     has_picture: bool = True
+    # SHA-256 of the uploaded file; "" when it is not known (opened from QLever).
+    sha256: str = ""
 
     @property
     def doc_uuid(self) -> str:
@@ -126,6 +132,16 @@ class ImageCollection:
             bundle=DatasetInfo.from_dict(d.get("bundle") or {}),
             images=[ImageItem.from_dict(i) for i in d.get("images", [])],
         )
+
+
+def collection_title(coll: ImageCollection) -> str:
+    """The collection's name (Bundle tab), or one made from its images' titles."""
+    if coll.bundle.title.strip():
+        return coll.bundle.title.strip()
+    titles = [i.info.title.strip() or Path(i.filename).stem for i in coll.images]
+    n = len(titles)
+    head = ", ".join(titles[:3]) + (", …" if n > 3 else "")
+    return f"{n} image{'' if n == 1 else 's'}: {head}"
 
 
 def effective_info(bundle: DatasetInfo, item: ImageItem) -> DatasetInfo:
@@ -240,18 +256,40 @@ class ImageStore:
             raise CollectionNotFound(image_id)
         return path
 
-    def add(self, coll: ImageCollection, filename: str, processed: Processed, modified: str = "") -> ImageItem:
+    def check_quota(self, extra: int) -> None:
+        quota = settings.work_dir_max_bytes
+        if quota > 0 and work_dir_usage(self.root) + extra > quota:
+            raise StorageFull(f"the server's upload storage is full (limit {quota} bytes); try again later")
+
+    def stage(self, collection_id: str, content: bytes) -> Path:
+        """Write an uploaded file into the collection's directory before it is decoded and
+        added (``add`` renames it), so a batch of uploads is not all held in memory."""
+        self.check_quota(len(content))
+        d = self._dir(collection_id)
+        if not d.is_dir():
+            raise CollectionNotFound(collection_id)
+        path = d / f".incoming-{uuid.uuid4().hex}"
+        path.write_bytes(content)
+        return path
+
+    def original(self, collection_id: str, item: ImageItem) -> Path | None:
+        """The uploaded file of ``item`` as it came, or None (opened from QLever)."""
+        if not item.uid.isalnum():
+            return None
+        path = self._dir(collection_id) / f"{item.uid}.original{ORIGINAL_EXT.get(item.mime, '')}"
+        return path if path.is_file() else None
+
+    def add(self, coll: ImageCollection, filename: str, processed: Processed, modified: str = "",
+            staged: Path | None = None) -> ImageItem:
         """Store the pictures of one more image; the caller saves the collection.
+        ``staged`` is the uploaded file (``stage``), kept as the image's original.
 
         Its dates start from the import: published is the day the photo was taken
         (EXIF) or else the file's last-modified day ``modified``; modified is that day
         or else the day taken. Both stay editable."""
         if settings.max_images > 0 and len(coll.images) >= settings.max_images:
             raise CollectionFull(f"a collection holds at most {settings.max_images} images")
-        quota = settings.work_dir_max_bytes
-        extra = len(processed.preview) + len(processed.thumb)
-        if quota > 0 and work_dir_usage(self.root) + extra > quota:
-            raise StorageFull(f"the server's upload storage is full (limit {quota} bytes); try again later")
+        self.check_quota(len(processed.preview) + len(processed.thumb))  # the original is on disk already
         item = ImageItem(
             uid=uuid.uuid4().hex,
             filename=Path(filename).name or "image",
@@ -260,12 +298,15 @@ class ImageStore:
             height=processed.height,
             size=processed.size,
             md5=processed.md5,
+            sha256=processed.sha256,
         )
         item.info.date_published = processed.taken or modified
         item.info.date_modified = modified or processed.taken
         d = self._dir(coll.uid)
         (d / f"{item.uid}.preview.jpg").write_bytes(processed.preview)
         (d / f"{item.uid}.thumb.jpg").write_bytes(processed.thumb)
+        if staged is not None:
+            staged.replace(d / f"{item.uid}.original{ORIGINAL_EXT.get(item.mime, '')}")
         coll.images.append(item)
         return item
 
@@ -285,3 +326,5 @@ class ImageStore:
         d = self._dir(coll.uid)
         for kind in ("preview", "thumb"):
             (d / f"{item.uid}.{kind}.jpg").unlink(missing_ok=True)
+        if (original := self.original(coll.uid, item)) is not None:
+            original.unlink(missing_ok=True)

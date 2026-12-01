@@ -140,6 +140,8 @@ VENDORED_SHAPES = Path(__file__).resolve().parent / "cdif" / "shapes" / "CDIF-Co
 # Image records declare only core + discovery, so they are checked at that level: the
 # Complete shapes would warn about profiles (provenance, variables...) an image has not.
 DISCOVERY_SHAPES = VENDORED_SHAPES.with_name("CDIF-Discovery-Shapes.ttl")
+# The CDIF Manifest profile's rules, for an image collection's record (README: patched).
+MANIFEST_SHAPES = VENDORED_SHAPES.with_name("CDIF-Manifest-Rules.shacl")
 
 
 def _shapes_file(shapes: Path | None = None) -> Path | None:
@@ -188,6 +190,25 @@ def shacl_check(graph: Graph, max_messages: int = 50, shapes: Path | None = None
         return _validate(graph, shapes, max_messages)
     data = graph.serialize(format="nt", encoding="utf-8")
     return _validate_in_child(data, shapes, max_messages, settings.shacl_timeout)
+
+
+def merge_shacl(results: list[dict], max_messages: int = 50) -> dict:
+    """Several ``shacl_check`` results of one graph as one: checked only when every
+    check ran, the reasons of those that did not, the shapes files joined."""
+    ran = [r for r in results if r["checked"]]
+    if len(ran) < len(results):
+        reasons = "; ".join(r["reason"] for r in results if not r["checked"])
+        out = _not_checked(reasons)
+        out["violations"] = sorted({v for r in ran for v in r["violations"]})[:max_messages]
+        return out
+    return {
+        "checked": True,
+        "shapes": " + ".join(r["shapes"] for r in ran),
+        "violations": sorted({v for r in ran for v in r["violations"]})[:max_messages],
+        "violation_count": sum(r["violation_count"] for r in ran),
+        "warnings": sum(r["warnings"] for r in ran),
+        "warning_messages": sorted({m for r in ran for m in r["warning_messages"]})[:max_messages],
+    }
 
 
 def _not_checked(reason: str) -> dict:

@@ -2,27 +2,30 @@
 
 Upload images (one or many), describe each with the vision model (staged as a
 suggestion the user accepts or rejects), edit the shared bundle defaults and each
-image's own fields, check against the CDIF shapes, and download a zip with one CDIF
-file per image.
+image's own fields, check against the CDIF shapes, and download the collection as an
+RO-Crate (``images/rocrate.py``): the images (when kept) with each image's CDIF record and
+a CDIF record of the collection in the manifest profile.
 """
 
 from __future__ import annotations
 
-import io
+import os
+import tempfile
 import uuid
-import zipfile
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from .. import qlever
 from ..config import settings
 from ..enrich import EnrichError, NotConfigured
 from ..images import describe as ai
+from ..images import rocrate
 from ..cdif.reverse import NotADocument
 from ..images.cdif import cdif_filename, dumps, image_cdif, image_from_graph
 from ..images.collection import (
@@ -33,6 +36,7 @@ from ..images.collection import (
     ImageStore,
     StorageFull,
     Suggestion,
+    collection_title,
     effective_info,
     split_inherited,
 )
@@ -109,6 +113,9 @@ class CollectionOut(BaseModel):
     rejected: list[RejectedOut] = Field(default_factory=list, description="uploads of this request that were refused")
     max_images: int
     ai_configured: bool
+    full_crate: bool = Field(
+        False, description="every image's uploaded file is kept, so the RO-Crate can include the images"
+    )
 
     @classmethod
     def build(cls, coll: ImageCollection, rejected: list[RejectedOut] | None = None) -> "CollectionOut":
@@ -119,12 +126,23 @@ class CollectionOut(BaseModel):
             rejected=rejected or [],
             max_images=settings.max_images,
             ai_configured=bool(settings.n8n_bearer_key),
+            # An image uploaded with its file kept has a SHA-256; one opened from QLever
+            # (or uploaded before files were kept) has none. The download checks the files.
+            full_crate=bool(coll.images) and all(i.has_picture and i.sha256 for i in coll.images),
         )
 
 
 class ImageCheckOut(BaseModel):
     id: str
     filename: str
+    shacl: ShaclOut
+
+
+class PackageCheckOut(BaseModel):
+    """The collection record (``cdifmetadata.json``) against the CDIF Discovery shapes and
+    the manifest rules, and what the package lacks (``missing_required``)."""
+
+    full_crate: bool = Field(description="the RO-Crate with images can be downloaded")
     shacl: ShaclOut
 
 
@@ -202,23 +220,38 @@ async def _add_files(
             modified = iso_day(days[n][:10]) if n < len(days) else ""
             try:
                 content = await _read(f)
-                processed.append((name, await run_in_threadpool(process, content, name), modified))
+                p = await run_in_threadpool(process, content, name)
+                # The file as it came, kept for the RO-Crate with images; on disk now, so
+                # a batch of uploads is not all held in memory.
+                staged = await run_in_threadpool(images.stage, collection_id, content)
+                del content
+                processed.append((name, p, modified, staged))
             except ImageRejected as exc:
                 rejected.append(RejectedOut(filename=name, reason=str(exc)))
+            except StorageFull as exc:
+                for *_, staged in processed:
+                    staged.unlink(missing_ok=True)
+                raise HTTPException(status_code=507, detail=str(exc))
+            except CollectionNotFound:
+                raise HTTPException(status_code=404, detail="Image collection not found or expired")
 
     def store() -> ImageCollection:
-        coll = _load(images, collection_id)
-        for name, p, modified in processed:
-            try:
-                images.add(coll, name, p, modified)
-            except CollectionFull as exc:
-                rejected.append(RejectedOut(filename=name, reason=str(exc)))
-            except StorageFull as exc:
-                images.save(coll)
-                raise HTTPException(status_code=507, detail=str(exc))
-        images.default_bundle_dates(coll)
-        images.save(coll)
-        return coll
+        try:
+            coll = _load(images, collection_id)
+            for name, p, modified, staged in processed:
+                try:
+                    images.add(coll, name, p, modified, staged)
+                except CollectionFull as exc:
+                    rejected.append(RejectedOut(filename=name, reason=str(exc)))
+                except StorageFull as exc:
+                    images.save(coll)
+                    raise HTTPException(status_code=507, detail=str(exc))
+            images.default_bundle_dates(coll)
+            images.save(coll)
+            return coll
+        finally:
+            for *_, staged in processed:  # those not added (renamed when they were)
+                staged.unlink(missing_ok=True)
 
     async with admission.uploads.hold(collection_id):
         coll = await run_in_threadpool(store)
@@ -401,19 +434,77 @@ def get_image_cdif(collection_id: str, image_id: str, images: ImageStore = Depen
     )
 
 
-@router.get("/{collection_id}/cdif.zip")
-def get_collection_zip(collection_id: str, images: ImageStore = Depends(get_images)) -> Response:
-    """One CDIF file per image, ``<image name>.cdif.jsonld``."""
+def _crate(images: ImageStore, coll: ImageCollection, with_images: bool) -> rocrate.Crate:
+    try:
+        return rocrate.build(coll, images, with_images)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=f"{exc}; download the metadata crate instead")
+
+
+@router.get("/{collection_id}/rocrate.zip", response_class=FileResponse)
+def get_rocrate(
+    collection_id: str, with_images: bool = False, images: ImageStore = Depends(get_images)
+) -> FileResponse:
+    """The collection as an RO-Crate 1.2 zip (CDIF Manifest profile): ro-crate-metadata.json,
+    cdifmetadata.json (the collection's CDIF record), ``metadata/<image>.cdif.jsonld`` per
+    image, and with ``with_images`` the uploaded files under ``images/`` (409 when a file is
+    not kept, as for images opened from QLever)."""
     coll = _load(images, collection_id)
-    buf, taken = io.BytesIO(), set()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for item in coll.images:
-            zf.writestr(cdif_filename(item, taken), dumps(image_cdif(coll, item)))
-    return Response(
-        buf.getvalue(),
+    if not coll.images:
+        raise HTTPException(status_code=409, detail="The collection has no images")
+    crate = _crate(images, coll, with_images)
+    try:
+        images.check_quota(crate.size_estimate)
+    except StorageFull as exc:
+        raise HTTPException(status_code=507, detail=str(exc))
+    # Built on disk in the collection's directory (it can reach the size of every image)
+    # and removed once sent.
+    fd, name = tempfile.mkstemp(prefix=".crate-", suffix=".zip", dir=images.root / coll.uid)
+    os.close(fd)
+    path = Path(name)
+    try:
+        rocrate.write_zip(crate, path)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return FileResponse(
+        path,
         media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="images_CDIF.zip"'},
+        filename=crate.zip_name,
+        background=BackgroundTask(path.unlink, missing_ok=True),
     )
+
+
+@router.get("/{collection_id}/collection.cdif.jsonld")
+def get_collection_record(
+    collection_id: str, with_images: bool = False, images: ImageStore = Depends(get_images)
+) -> Response:
+    """The collection's CDIF record on its own (``cdifmetadata.json`` of the RO-Crate), for a
+    catalogue that harvests records rather than packages."""
+    coll = _load(images, collection_id)
+    crate = _crate(images, coll, with_images)
+    stem = crate.zip_name.removesuffix(".zip")
+    return Response(
+        crate.record_bytes,
+        media_type="application/ld+json",
+        headers={"Content-Disposition": f'attachment; filename="{stem}.cdif.jsonld"'},
+    )
+
+
+@router.post("/{collection_id}/package/check", response_model=PackageCheckOut)
+async def check_package(collection_id: str, images: ImageStore = Depends(get_images)) -> PackageCheckOut:
+    """The collection record against the CDIF Discovery shapes and the Manifest rules
+    (``CDIF-Manifest-Rules.shacl``), plus what the package lacks."""
+    coll = await run_in_threadpool(_load, images, collection_id)
+    full = await run_in_threadpool(rocrate.full_crate_available, coll, images)
+    crate = await run_in_threadpool(rocrate.build, coll, images, full)
+    graph = await run_in_threadpool(qlever.cdif_graph, crate.record)
+    results = []
+    for shapes in (qlever.DISCOVERY_SHAPES, qlever.MANIFEST_SHAPES):
+        async with admission.validations.slot():
+            results.append(await run_in_threadpool(qlever.shacl_check, graph, shapes=shapes))
+    notes = await run_in_threadpool(rocrate.package_notes, coll, images)
+    return PackageCheckOut(full_crate=full, shacl=ShaclOut(**qlever.merge_shacl(results), missing_required=notes))
 
 
 @router.post("/{collection_id}/check", response_model=list[ImageCheckOut])
@@ -439,16 +530,6 @@ async def check_collection(collection_id: str, images: ImageStore = Depends(get_
 def _qlever_configured() -> None:
     if not qlever.configured():
         raise HTTPException(status_code=503, detail="QLever is not configured on this server (DDI_QLEVER_URL)")
-
-
-def collection_title(coll: ImageCollection) -> str:
-    """The collection's name (Bundle tab), or one made from its images' titles."""
-    if coll.bundle.title.strip():
-        return coll.bundle.title.strip()
-    titles = [i.info.title.strip() or Path(i.filename).stem for i in coll.images]
-    n = len(titles)
-    head = ", ".join(titles[:3]) + (", …" if n > 3 else "")
-    return f"{n} image{'' if n == 1 else 's'}: {head}"
 
 
 @router.post("/{collection_id}/qlever", response_model=CollectionSaveOut)
